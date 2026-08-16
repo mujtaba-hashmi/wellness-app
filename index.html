@@ -464,6 +464,7 @@
   var STORAGE_KEY = 'perimenopause_entries';
   var PROFILE_KEY = 'perimenopause_profile';
   var LOCK_KEY = 'perimenopause_lock';
+  var BACKUP_KEY = 'perimenopause_last_backup';
 
   var state = {
     entries: [],
@@ -471,6 +472,7 @@
     activeTab: 'today',
     draft: null,
     moreSymptomsOpen: false,
+    lastBackupDate: null,
     summaryRange: 30,
     unlocked: false,
     pinBuffer: ''
@@ -557,27 +559,52 @@
   };
 
   // ---------- persistence ----------
+  // Uses real browser localStorage since this app runs as a standalone
+  // hosted page (GitHub Pages) on the phone, not inside Claude's artifact
+  // preview. Falls back to window.storage automatically if that API is
+  // ever present instead (e.g. testing inside Claude.ai).
+  var Store = {
+    get: async function(key){
+      if(window.storage && typeof window.storage.get === 'function'){
+        try{ var r = await window.storage.get(key, false); return r ? r.value : null; }
+        catch(e){ return null; }
+      }
+      try{ return localStorage.getItem(key); }catch(e){ return null; }
+    },
+    set: async function(key, value){
+      if(window.storage && typeof window.storage.set === 'function'){
+        try{ await window.storage.set(key, value, false); return; }catch(e){ /* fall through */ }
+      }
+      try{ localStorage.setItem(key, value); }catch(e){ console.error('Could not save', key, e); }
+    },
+    remove: async function(key){
+      if(window.storage && typeof window.storage.delete === 'function'){
+        try{ await window.storage.delete(key, false); return; }catch(e){ /* fall through */ }
+      }
+      try{ localStorage.removeItem(key); }catch(e){ /* nothing to clear */ }
+    }
+  };
+
   async function loadAll(){
     try{
-      var r = await window.storage.get(STORAGE_KEY, false);
-      state.entries = r && r.value ? JSON.parse(r.value) : [];
+      var raw = await Store.get(STORAGE_KEY);
+      state.entries = raw ? JSON.parse(raw) : [];
     }catch(e){ state.entries = []; }
     try{
-      var p = await window.storage.get(PROFILE_KEY, false);
-      if(p && p.value) state.profile = JSON.parse(p.value);
+      var praw = await Store.get(PROFILE_KEY);
+      if(praw) state.profile = JSON.parse(praw);
     }catch(e){ /* no profile yet */ }
+    try{
+      state.lastBackupDate = await Store.get(BACKUP_KEY);
+    }catch(e){ state.lastBackupDate = null; }
   }
 
   async function saveEntries(){
-    try{
-      await window.storage.set(STORAGE_KEY, JSON.stringify(state.entries), false);
-    }catch(e){ console.error('Could not save entry', e); }
+    await Store.set(STORAGE_KEY, JSON.stringify(state.entries));
   }
 
   async function saveProfile(){
-    try{
-      await window.storage.set(PROFILE_KEY, JSON.stringify(state.profile), false);
-    }catch(e){ console.error('Could not save profile', e); }
+    await Store.set(PROFILE_KEY, JSON.stringify(state.profile));
   }
 
   // ---------- date helpers ----------
@@ -1096,6 +1123,18 @@
         physStatsHTML() +
       '</div>' +
 
+      '<div class="section" style="border-left-color:var(--wine-deep);">' +
+        '<div class="section-head"><span class="section-title">Backup &amp; Restore</span><span class="section-tag">Do this regularly</span></div>' +
+        '<p style="font-size:12.5px;color:var(--ink-soft);line-height:1.55;margin-top:0;">Your entries live in this browser only. If Samsung Internet\u2019s site data is ever cleared, or the browser is reinstalled, everything here would be lost unless you\u2019ve saved a backup file. Export one after logging days, and keep the file somewhere safe \u2014 Google Drive, email to yourself, or WhatsApp.</p>' +
+        (state.lastBackupDate ? '<p style="font-family:var(--mono);font-size:11.5px;color:var(--sage);margin:-4px 0 10px;">Last backup: ' + fmtDate(state.lastBackupDate) + '</p>' : '') +
+        '<button class="save-btn" id="exportBtn" style="margin-top:2px;">Export Backup File</button>' +
+        '<div class="save-note" id="exportNote"></div>' +
+        '<label style="display:block;font-size:12.5px;color:var(--ink-soft);margin:10px 0 6px;">Restore from a backup file</label>' +
+        '<input type="file" id="importFile" accept="application/json,.json" style="width:100%;font-size:12.5px;">' +
+        '<button class="btn-secondary" id="importBtn" style="margin-top:8px;">Import Backup</button>' +
+        '<div class="save-note" id="importNote"></div>' +
+      '</div>' +
+
       '<div class="section" style="border-left-color:var(--wine);">' +
         '<div class="section-head"><span class="section-title">Doctor Data Sheet</span><span class="section-tag">Export</span></div>' +
         '<div class="field"><label>Mother\u2019s menopause age (approx.)</label><input type="text" id="p-momage" placeholder="e.g. 50" value="'+(state.profile.momAge||'')+'"></div>' +
@@ -1247,6 +1286,65 @@
       state.entries = [];
       await saveEntries();
       renderApp();
+    });
+
+    document.getElementById('exportBtn').addEventListener('click', async function(){
+      var payload = {
+        app: 'My Perimenopause',
+        version: 1,
+        exportedAt: todayStr(),
+        entries: state.entries,
+        profile: state.profile
+      };
+      var json = JSON.stringify(payload, null, 2);
+      var blob = new Blob([json], { type: 'application/json' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'perimenopause-backup-' + todayStr() + '.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function(){ URL.revokeObjectURL(url); }, 2000);
+
+      state.lastBackupDate = todayStr();
+      await Store.set(BACKUP_KEY, state.lastBackupDate);
+      var note = document.getElementById('exportNote');
+      if(note) note.textContent = 'Saved \u2014 check your Downloads folder or share dialog.';
+    });
+
+    document.getElementById('importBtn').addEventListener('click', function(){
+      var fileInput = document.getElementById('importFile');
+      var note = document.getElementById('importNote');
+      var file = fileInput.files && fileInput.files[0];
+      if(!file){ note.textContent = 'Choose a backup file first.'; return; }
+
+      var reader = new FileReader();
+      reader.onload = async function(){
+        var data;
+        try{ data = JSON.parse(reader.result); }
+        catch(e){ note.textContent = 'That file isn\u2019t a valid backup.'; return; }
+
+        var importedEntries = Array.isArray(data.entries) ? data.entries : null;
+        if(!importedEntries){ note.textContent = 'That file isn\u2019t a valid backup.'; return; }
+
+        if(!confirm('Import ' + importedEntries.length + ' entries? These will be merged into your current log \u2014 matching dates will be overwritten by the backup.')) return;
+
+        var map = {};
+        state.entries.forEach(function(e){ map[e.date] = e; });
+        importedEntries.forEach(function(e){ if(e && e.date) map[e.date] = e; });
+        state.entries = Object.keys(map).map(function(d){ return map[d]; });
+        await saveEntries();
+
+        if(data.profile && typeof data.profile === 'object'){
+          state.profile = Object.assign({}, state.profile, data.profile);
+          await saveProfile();
+        }
+
+        note.textContent = 'Imported ' + importedEntries.length + ' entries.';
+        renderApp();
+      };
+      reader.readAsText(file);
     });
 
     document.getElementById('genSheetBtn').addEventListener('click', async function(){
@@ -1431,15 +1529,15 @@
 
   async function loadLock(){
     try{
-      var r = await window.storage.get(LOCK_KEY, false);
-      return r && r.value ? JSON.parse(r.value) : null;
+      var raw = await Store.get(LOCK_KEY);
+      return raw ? JSON.parse(raw) : null;
     }catch(e){ return null; }
   }
   async function saveLock(obj){
-    try{ await window.storage.set(LOCK_KEY, JSON.stringify(obj), false); }catch(e){ console.error(e); }
+    await Store.set(LOCK_KEY, JSON.stringify(obj));
   }
   async function clearLock(){
-    try{ await window.storage.delete(LOCK_KEY, false); }catch(e){ /* nothing to clear */ }
+    await Store.remove(LOCK_KEY);
   }
 
   function renderPinDots(){
